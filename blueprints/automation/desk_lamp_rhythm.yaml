@@ -1,0 +1,149 @@
+blueprint:
+  name: Desk lamp rhythm / 台灯自然节律
+  description: Motion and illuminance brightness control with a smooth sun and clock
+    target. Changes brightness only while the lamp is already on. / 基于人体与照度事件平滑调整亮度，仅在台灯已开启时工作。
+  domain: automation
+  input:
+    lamp:
+      name: Desk lamp / 台灯
+      selector:
+        entity:
+          domain: light
+    motion_dark:
+      name: Motion below 50 lux / 低于 50 lux 有人
+      selector:
+        entity:
+          domain: binary_sensor
+    motion_dim:
+      name: Motion below 200 lux / 低于 200 lux 有人
+      selector:
+        entity:
+          domain: binary_sensor
+    motion_bright:
+      name: Motion above 500 lux / 高于 500 lux 有人
+      selector:
+        entity:
+          domain: binary_sensor
+    manual_hold:
+      name: Manual hold timer / 手动保持计时器
+      selector:
+        entity:
+          domain: timer
+    master_enable:
+      name: Enable brightness control / 亮度控制总开关
+      selector:
+        entity:
+          domain:
+          - switch
+          - input_boolean
+    sleep_mode:
+      name: Sleep mode / 睡眠模式
+      selector:
+        entity:
+          domain:
+          - switch
+          - input_boolean
+variables:
+  lamp: !input lamp
+  motion_dark: !input motion_dark
+  motion_dim: !input motion_dim
+  motion_bright: !input motion_bright
+  manual_hold: !input manual_hold
+  master_enable: !input master_enable
+  sleep_mode: !input sleep_mode
+mode: restart
+max_exceeded: silent
+triggers:
+- trigger: state
+  entity_id: !input motion_dark
+  from: 'off'
+  to: 'on'
+  id: dark
+- trigger: state
+  entity_id: !input motion_dim
+  from: 'off'
+  to: 'on'
+  id: dim
+- trigger: state
+  entity_id: !input motion_bright
+  from: 'off'
+  to: 'on'
+  id: bright
+- trigger: state
+  entity_id: !input lamp
+  attribute: brightness
+  id: manual
+conditions:
+- condition: or
+  conditions:
+  - condition: template
+    value_template: "{{ trigger is defined and trigger.id == 'manual'\n   and trigger.from_state is not none and trigger.to_state is not none\n   and trigger.from_state.state == 'on' and trigger.to_state.state == 'on'\n   and trigger.to_state.context.parent_id is none }}"
+  - condition: and
+    conditions:
+    - condition: template
+      value_template: '{{ trigger is not defined or trigger.id != ''manual'' }}'
+    - condition: state
+      entity_id: !input manual_hold
+      state: idle
+    - condition: state
+      entity_id: !input lamp
+      state: 'on'
+    - condition: state
+      entity_id: !input master_enable
+      state: 'on'
+    - condition: state
+      entity_id: !input sleep_mode
+      state: 'off'
+    - condition: template
+      value_template: '{{ state_attr(lamp, ''brightness'') | int(0) > 13 }}'
+actions:
+- if:
+  - condition: template
+    value_template: '{{ trigger is defined and trigger.id == ''manual'' }}'
+  then:
+  - action: timer.start
+    target:
+      entity_id: !input manual_hold
+    data:
+      duration: 00:30:00
+  - stop: Manual brightness hold started
+- delay: 00:00:02
+- variables:
+    event_band: '{{ trigger.id if trigger is defined and trigger.id is defined else ''dim'' }}'
+    band: '{% set recent_dark = (as_timestamp(now()) - as_timestamp(states[motion_dark].last_changed, 0)) < 4 %} {{ ''dark'' if event_band == ''dark'' or (event_band == ''dim'' and recent_dark) else event_band }}'
+    target_pct: >-
+      {% set hour = now().hour + now().minute / 60 %}
+      {% set elevation = state_attr('sun.sun', 'elevation') | float(none) %}
+      {% set day = (elevation + 6) / 18 if elevation is not none else [(hour - 7) / 1.5, (19 - hour) / 1.5] | min %}
+      {% set x = [1, [0, day] | max] | min %}
+      {% set y = [1, [0, [(hour - 5.5) / 2, (23 - hour) / 2] | min] | max] | min %}
+      {% set sunlight = x * x * (3 - 2 * x) %}
+      {% set awake = y * y * (3 - 2 * y) %}
+      {% set low, mid, high = (30, 55, 80) if band == 'dark' else (20, 35, 55) if band == 'dim' else (8, 10, 15) %}
+      {{ (low + awake * (mid - low + sunlight * (high - mid))) | round(0) | int }}
+    start_pct: '{{ (state_attr(lamp, ''brightness'') | float(0) / 2.55) | round(0) }}'
+- condition: template
+  value_template: '{{ (target_pct | float - start_pct | float) | abs >= 4 }}'
+- repeat:
+    count: 5
+    sequence:
+    - condition: state
+      entity_id: !input manual_hold
+      state: idle
+    - condition: state
+      entity_id: !input lamp
+      state: 'on'
+    - condition: state
+      entity_id: !input master_enable
+      state: 'on'
+    - condition: state
+      entity_id: !input sleep_mode
+      state: 'off'
+    - condition: template
+      value_template: '{{ state_attr(lamp, ''brightness'') | int(0) > 13 }}'
+    - action: light.turn_on
+      target:
+        entity_id: !input lamp
+      data:
+        brightness_pct: '{{ (start_pct | float + (target_pct | float - start_pct | float) * repeat.index / 5) | round(0) | int }}'
+    - delay: 00:00:01
